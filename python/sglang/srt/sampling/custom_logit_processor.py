@@ -40,7 +40,8 @@ class CustomLogitProcessor(ABC):
     @classmethod
     def from_str(cls, json_str: str):
         """Deserialize a callable function from a JSON string."""
-        return _cache_from_str(json_str)()
+        obj = _cache_from_str(json_str)
+        return obj() if isinstance(obj, type) else obj
 
 
 class DisallowedTokensLogitsProcessor(CustomLogitProcessor):

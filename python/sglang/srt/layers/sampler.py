@@ -1,4 +1,7 @@
+import json
 import logging
+import os
+import time
 from typing import Callable, Dict, List, Optional, Tuple
 
 import torch
@@ -31,6 +34,41 @@ if is_npu():
     import torch_npu
 
 logger = logging.getLogger(__name__)
+
+_AGENT_DEBUG_LOG_PATH = "/root/miles/.cursor/debug-02c071.log"
+_AGENT_DEBUG_SESSION_ID = "02c071"
+_AGENT_DEBUG_COUNTS: dict[object, int] = {}
+
+
+def _agent_debug_log(*args, limit: int = 100) -> None:
+    if len(args) == 5:
+        run_id, hypothesis_id, location, message, data = args
+    elif len(args) == 4:
+        hypothesis_id, location, message, data = args
+        run_id = os.environ.get("MILES_DEBUG_RUN_ID", "initial")
+    else:
+        return
+    key = (str(run_id), str(hypothesis_id), str(location), str(message))
+    count = _AGENT_DEBUG_COUNTS.get(key, 0)
+    if count >= limit:
+        return
+    _AGENT_DEBUG_COUNTS[key] = count + 1
+    try:
+        payload = {
+            "sessionId": _AGENT_DEBUG_SESSION_ID,
+            "id": f"log_{time.time_ns()}_{os.getpid()}",
+            "runId": run_id,
+            "hypothesisId": hypothesis_id,
+            "location": location,
+            "message": message,
+            "data": data | {"sequence": count},
+            "timestamp": int(time.time() * 1000),
+        }
+        os.makedirs(os.path.dirname(_AGENT_DEBUG_LOG_PATH), exist_ok=True)
+        with open(_AGENT_DEBUG_LOG_PATH, "a", encoding="utf-8") as f:
+            f.write(json.dumps(payload, default=str, separators=(",", ":")) + "\n")
+    except Exception:
+        pass
 
 SYNC_TOKEN_IDS_ACROSS_TP = get_bool_env_var("SYNC_TOKEN_IDS_ACROSS_TP")
 SGLANG_RETURN_ORIGINAL_LOGPROB = get_bool_env_var("SGLANG_RETURN_ORIGINAL_LOGPROB")
@@ -148,6 +186,44 @@ class Sampler(nn.Module):
         self, logits: torch.Tensor, sampling_info: SamplingBatchInfo
     ) -> torch.Tensor:
         """Apply custom logit processors and handle NaN detection."""
+        custom_params = getattr(sampling_info, "custom_params", None) or []
+        output_lens = []
+        sample_output_lens = []
+        for param in custom_params:
+            req = param.get("__req__") if isinstance(param, dict) else None
+            output_len = len(getattr(req, "output_ids", []) or []) if req is not None else None
+            output_lens.append(output_len)
+            if len(sample_output_lens) < 8:
+                sample_output_lens.append(output_len)
+        max_output_len = max((x for x in output_lens if x is not None), default=0)
+        phase = "decode_like" if max_output_len > 0 else "prefill_like"
+        output_bucket = max_output_len // 100
+        debug_key = f"preprocess:{phase}:{sampling_info.has_custom_logit_processor}:{output_bucket}"
+        _AGENT_DEBUG_COUNTS[debug_key] = _AGENT_DEBUG_COUNTS.get(debug_key, 0) + 1
+        if _AGENT_DEBUG_COUNTS[debug_key] <= 5:
+            # region agent log
+            _agent_debug_log(
+                "initial",
+                "H2,H3",
+                "sglang/srt/layers/sampler.py:Sampler._preprocess_logits",
+                "sampler_preprocess_logits",
+                {
+                    "phase": phase,
+                    "forward_mode": getattr(sampling_info, "_agent_debug_forward_mode", None),
+                    "logits_shape": tuple(logits.shape),
+                    "sampling_batch_size": len(sampling_info),
+                    "has_custom_logit_processor": sampling_info.has_custom_logit_processor,
+                    "custom_params_count": len(custom_params) if custom_params else None,
+                    "sample_output_lens": sample_output_lens,
+                    "max_output_len": max_output_len,
+                    "custom_processor_count": (
+                        len(sampling_info.custom_logit_processor)
+                        if sampling_info.custom_logit_processor is not None
+                        else None
+                    ),
+                },
+            )
+            # endregion
         # Apply the custom logit processors if registered in the sampling info
         if sampling_info.has_custom_logit_processor:
             apply_custom_logit_processor(logits, sampling_info)
@@ -816,6 +892,40 @@ def apply_custom_logit_processor(
     ) in sampling_batch_info.custom_logit_processor.items():
         # Get the batch indices that need to be processed
         batch_indices = batch_mask.nonzero(as_tuple=True)[0]
+        params_for_processor = [sampling_batch_info.custom_params[i] for i in batch_indices]
+        output_lens = []
+        sample_output_lens = []
+        for param in params_for_processor:
+            req = param.get("__req__") if isinstance(param, dict) else None
+            output_len = len(getattr(req, "output_ids", []) or []) if req is not None else None
+            output_lens.append(output_len)
+            if len(sample_output_lens) < 8:
+                sample_output_lens.append(output_len)
+        max_output_len = max((x for x in output_lens if x is not None), default=0)
+        phase = "decode_like" if max_output_len > 0 else "prefill_like"
+        output_bucket = max_output_len // 100
+        debug_key = f"apply_custom:{phase}:{processor.__class__.__name__}:{output_bucket}"
+        _AGENT_DEBUG_COUNTS[debug_key] = _AGENT_DEBUG_COUNTS.get(debug_key, 0) + 1
+        if _AGENT_DEBUG_COUNTS[debug_key] <= 5:
+            # region agent log
+            _agent_debug_log(
+                "initial",
+                "H3,H5",
+                "sglang/srt/layers/sampler.py:apply_custom_logit_processor",
+                "sampler_execute_custom_processor",
+                {
+                    "phase": phase,
+                    "forward_mode": getattr(sampling_batch_info, "_agent_debug_forward_mode", None),
+                    "processor_class": processor.__class__.__name__,
+                    "logits_shape": tuple(logits.shape),
+                    "batch_mask_size": int(batch_mask.shape[0]),
+                    "selected_batch_size": int(batch_indices.numel()),
+                    "num_tokens_in_batch": num_tokens_in_batch,
+                    "sample_output_lens": sample_output_lens,
+                    "max_output_len": max_output_len,
+                },
+            )
+            # endregion
 
         assert batch_mask.shape[0] == len(sampling_batch_info), (
             f"The number of batch mask ({batch_mask.shape[0]}) does not match the number of "
@@ -826,7 +936,7 @@ def apply_custom_logit_processor(
         # Apply the processor to the logits
         logits[batch_mask] = processor(
             logits[batch_mask],
-            [sampling_batch_info.custom_params[i] for i in batch_indices],
+            params_for_processor,
         )
 
         logger.debug(

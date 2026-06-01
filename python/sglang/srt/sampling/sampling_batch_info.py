@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import dataclasses
+import json
 import logging
+import os
+import time
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple
 
 import torch
@@ -17,6 +20,41 @@ if TYPE_CHECKING:
 
 
 logger = logging.getLogger(__name__)
+
+_AGENT_DEBUG_LOG_PATH = "/root/miles/.cursor/debug-02c071.log"
+_AGENT_DEBUG_SESSION_ID = "02c071"
+_AGENT_DEBUG_COUNTS: dict[tuple[str, str, str], int] = {}
+
+
+def _agent_debug_log(*args, limit: int = 100) -> None:
+    if len(args) == 5:
+        run_id, hypothesis_id, location, message, data = args
+    elif len(args) == 4:
+        hypothesis_id, location, message, data = args
+        run_id = os.environ.get("MILES_DEBUG_RUN_ID", "initial")
+    else:
+        return
+    key = (str(run_id), str(hypothesis_id), str(location), str(message))
+    count = _AGENT_DEBUG_COUNTS.get(key, 0)
+    if count >= limit:
+        return
+    _AGENT_DEBUG_COUNTS[key] = count + 1
+    try:
+        payload = {
+            "sessionId": _AGENT_DEBUG_SESSION_ID,
+            "id": f"log_{time.time_ns()}_{os.getpid()}",
+            "runId": run_id,
+            "hypothesisId": hypothesis_id,
+            "location": location,
+            "message": message,
+            "data": data | {"sequence": count},
+            "timestamp": int(time.time() * 1000),
+        }
+        os.makedirs(os.path.dirname(_AGENT_DEBUG_LOG_PATH), exist_ok=True)
+        with open(_AGENT_DEBUG_LOG_PATH, "a", encoding="utf-8") as f:
+            f.write(json.dumps(payload, default=str, separators=(",", ":")) + "\n")
+    except Exception:
+        pass
 
 
 @dataclasses.dataclass
@@ -149,6 +187,32 @@ class SamplingBatchInfo:
             merged_custom_logit_processor = None
             custom_params = None
 
+        forward_mode = str(getattr(batch, "forward_mode", None))
+        output_lens = [len(getattr(r, "output_ids", []) or []) for r in reqs]
+        debug_key = f"from_schedule_batch:{forward_mode}:{has_custom_logit_processor}"
+        _AGENT_DEBUG_COUNTS[debug_key] = _AGENT_DEBUG_COUNTS.get(debug_key, 0) + 1
+        if _AGENT_DEBUG_COUNTS[debug_key] <= 3:
+            # region agent log
+            _agent_debug_log(
+                "initial",
+                "H2",
+                "sglang/srt/sampling/sampling_batch_info.py:SamplingBatchInfo.from_schedule_batch",
+                "sampling_info_created",
+                {
+                    "forward_mode": forward_mode,
+                    "batch_size": len(reqs),
+                    "server_enable_custom_logit_processor": global_server_args.enable_custom_logit_processor,
+                    "has_custom_logit_processor": has_custom_logit_processor,
+                    "reqs_with_processor": sum(1 for r in reqs if r.custom_logit_processor),
+                    "custom_params_count": len(custom_params) if custom_params is not None else None,
+                    "min_output_len": min(output_lens, default=None),
+                    "max_output_len": max(output_lens, default=None),
+                    "decode_batch_idx_min": min((getattr(r, "decode_batch_idx", 0) for r in reqs), default=None),
+                    "decode_batch_idx_max": max((getattr(r, "decode_batch_idx", 0) for r in reqs), default=None),
+                },
+            )
+            # endregion
+
         # Each penalizers will do nothing if they evaluate themselves as not required by looking at
         # the sampling_params of the requests (See {_is_required()} of each penalizers). So this
         # should not add hefty computation overhead other than simple checks.
@@ -185,6 +249,8 @@ class SamplingBatchInfo:
             device=device,
             logit_bias=logit_bias,
         )
+        ret._agent_debug_forward_mode = forward_mode
+        ret._agent_debug_output_lens_sample = output_lens[:8]
         ret.adjusted_from_schedule_batch(batch, vocab_size)
         return ret
 

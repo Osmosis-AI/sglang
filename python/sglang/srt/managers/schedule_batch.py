@@ -37,8 +37,11 @@ TODO(lmzheng): ModelWorkerBatch seems a bit redundant and we consider removing i
 
 import copy
 import dataclasses
+import json
 import logging
+import os
 import re
+import time
 from concurrent.futures import Future
 from enum import Enum, auto
 from functools import lru_cache
@@ -107,6 +110,41 @@ INIT_INCREMENTAL_DETOKENIZATION_OFFSET = 5
 MM_PAD_SHIFT_VALUE = 1_000_000
 
 logger = logging.getLogger(__name__)
+
+_AGENT_DEBUG_LOG_PATH = "/root/miles/.cursor/debug-02c071.log"
+_AGENT_DEBUG_SESSION_ID = "02c071"
+_AGENT_DEBUG_COUNTS: dict[object, int] = {}
+
+
+def _agent_debug_log(*args, limit: int = 100) -> None:
+    if len(args) == 5:
+        run_id, hypothesis_id, location, message, data = args
+    elif len(args) == 4:
+        hypothesis_id, location, message, data = args
+        run_id = os.environ.get("MILES_DEBUG_RUN_ID", "initial")
+    else:
+        return
+    key = (str(run_id), str(hypothesis_id), str(location), str(message))
+    count = _AGENT_DEBUG_COUNTS.get(key, 0)
+    if count >= limit:
+        return
+    _AGENT_DEBUG_COUNTS[key] = count + 1
+    try:
+        payload = {
+            "sessionId": _AGENT_DEBUG_SESSION_ID,
+            "id": f"log_{time.time_ns()}_{os.getpid()}",
+            "runId": run_id,
+            "hypothesisId": hypothesis_id,
+            "location": location,
+            "message": message,
+            "data": data | {"sequence": count},
+            "timestamp": int(time.time() * 1000),
+        }
+        os.makedirs(os.path.dirname(_AGENT_DEBUG_LOG_PATH), exist_ok=True)
+        with open(_AGENT_DEBUG_LOG_PATH, "a", encoding="utf-8") as f:
+            f.write(json.dumps(payload, default=str, separators=(",", ":")) + "\n")
+    except Exception:
+        pass
 
 
 @lru_cache(maxsize=1)
@@ -643,6 +681,9 @@ class Req(ReqDllmMixin):
         self.reasoning_tokens = 0
 
         # Sampling info
+        if custom_logit_processor is not None and not isinstance(sampling_params.custom_params, dict):
+            sampling_params = copy.copy(sampling_params)
+            sampling_params.custom_params = {}
         if isinstance(sampling_params.custom_params, dict):
             sampling_params = copy.copy(sampling_params)
             sampling_params.custom_params = sampling_params.custom_params | {
@@ -2066,6 +2107,44 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
     def prepare_for_decode(self):
         self.forward_mode = ForwardMode.DECODE
         bs = len(self.reqs)
+        sampling_info = self.sampling_info
+        output_lens = [len(getattr(req, "output_ids", []) or []) for req in self.reqs]
+        if sampling_info is not None:
+            sampling_info._agent_debug_forward_mode = str(self.forward_mode)
+            sampling_info._agent_debug_output_lens_sample = output_lens[:8]
+        has_custom = bool(getattr(sampling_info, "has_custom_logit_processor", False))
+        max_output_len = max(output_lens, default=0)
+        output_bucket = max_output_len // 100
+        debug_key = f"prepare_for_decode:{has_custom}:{output_bucket}"
+        _AGENT_DEBUG_COUNTS[debug_key] = _AGENT_DEBUG_COUNTS.get(debug_key, 0) + 1
+        if _AGENT_DEBUG_COUNTS[debug_key] <= 5:
+            # region agent log
+            _agent_debug_log(
+                "initial",
+                "H2,H3",
+                "sglang/srt/managers/schedule_batch.py:ScheduleBatch.prepare_for_decode",
+                "prepare_for_decode_sampling_info",
+                {
+                    "batch_size": bs,
+                    "has_sampling_info": sampling_info is not None,
+                    "has_custom_logit_processor": has_custom,
+                    "custom_params_count": (
+                        len(getattr(sampling_info, "custom_params", []) or [])
+                        if sampling_info is not None
+                        else None
+                    ),
+                    "custom_processor_count": (
+                        len(getattr(sampling_info, "custom_logit_processor", {}) or {})
+                        if sampling_info is not None
+                        else None
+                    ),
+                    "min_output_len": min(output_lens, default=None),
+                    "max_output_len": max_output_len,
+                    "decode_batch_idx_min": min((req.decode_batch_idx for req in self.reqs), default=None),
+                    "decode_batch_idx_max": max((req.decode_batch_idx for req in self.reqs), default=None),
+                },
+            )
+            # endregion
         # Decode embeds the last output token via embed_tokens; clear the stale
         # prefill-time tensor so it doesn't leak into ForwardBatch.
         self.input_embeds = None

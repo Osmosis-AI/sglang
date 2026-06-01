@@ -169,6 +169,11 @@ class ReqState:
     # For return_prompt_token_ids: stores prompt token IDs captured after tokenization
     prompt_token_ids: Optional[List[int]] = None
 
+    # Guards against double-releasing the LoRA registry counter (a request must
+    # release its adapter usage exactly once across the normal-finish, running-abort,
+    # and waiting-queue-abort paths).
+    lora_released: bool = False
+
 
 class InputFormat(Enum):
     """Input format types for tokenization handling."""
@@ -1236,8 +1241,7 @@ class TokenizerManager(TokenizerCommunicatorMixin, TokenizerManagerScoreMixin):
                             del self.rid_to_state[state.obj.rid]
 
                         # Mark ongoing LoRA request as finished.
-                        if self.server_args.enable_lora and state.obj.lora_path:
-                            await self.lora_registry.release(state.obj.lora_id)
+                        self._release_lora_request(state)
                         if not is_stream:
                             raise fastapi.HTTPException(
                                 status_code=finish_reason["status_code"],
@@ -1704,8 +1708,7 @@ class TokenizerManager(TokenizerCommunicatorMixin, TokenizerManagerScoreMixin):
                 del self.rid_to_state[rid]
 
                 # Mark ongoing LoRA request as finished.
-                if self.server_args.enable_lora and state.obj.lora_path:
-                    asyncio.create_task(self.lora_registry.release(state.obj.lora_id))
+                self._release_lora_request(state)
 
             state.out_list.append(out_dict)
             state.event.set()
@@ -2230,12 +2233,31 @@ class TokenizerManager(TokenizerCommunicatorMixin, TokenizerManagerScoreMixin):
         """Put some custom force exit logic here."""
         pass
 
+    def _release_lora_request(self, state: ReqState):
+        """Release a request's LoRA adapter usage exactly once.
+
+        Must be called on every terminal path (normal finish, running abort, and
+        waiting-queue abort). Without this on the waiting-queue-abort path, the
+        adapter's ``LoRARegistry`` counter leaks and a later ``unload_lora_adapter``
+        blocks forever in ``wait_for_unload()``.
+        """
+        if not (self.server_args.enable_lora and state.obj.lora_path):
+            return
+        if state.lora_released:
+            return
+        state.lora_released = True
+        asyncio.create_task(self.lora_registry.release(state.obj.lora_id))
+
     def _handle_abort_req(self, recv_obj: AbortReq):
         if is_health_check_generate_req(recv_obj):
             return
         state = self.rid_to_state[recv_obj.rid]
         state.finished = True
         state.time_stats.set_finished_time()
+
+        # Requests aborted while still in the waiting queue are finalized here and
+        # never reach _handle_batch_output, so release their LoRA usage now.
+        self._release_lora_request(state)
 
         abort_message = recv_obj.abort_message or "Abort in waiting queue"
         finish_reason = {
