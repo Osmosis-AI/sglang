@@ -204,6 +204,13 @@ class BaseTpWorker(ABC):
                 metadata=flattened_data["metadata"],
             )
             tensors = dict(bucket.reconstruct_tensors())
+        elif recv_req.load_format == "safetensors_bytes":
+            # Cross-node safe path: actual tensor bytes (not a CUDA pointer).
+            # Sent by SGLangEngine.load_lora_from_object_ref() after ray.get()
+            # brings the tensors to the local node via Ray object store.
+            import base64
+            from safetensors.torch import load as st_load
+            tensors = st_load(base64.b64decode(recv_req.serialized_tensors))
         else:
             tensors = MultiprocessingSerializer.deserialize(recv_req.serialized_tensors)
         result = self.model_runner.load_lora_adapter_from_tensors(
